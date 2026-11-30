@@ -1,16 +1,18 @@
 name: Deploy to S3
 on:
   workflow_call:
+    inputs:
+      role-arn:   { type: string, required: true }
+      aws-region: { type: string, required: true }
     secrets:
-      AWS_ACCESS_KEY_ID:     { required: true }
-      AWS_SECRET_ACCESS_KEY: { required: true }
-      S3_BUCKET_NAME:        { required: true }
-      AWS_REGION:            { required: true }
+      S3_BUCKET_NAME: { required: true }
 
 jobs:
   plan:
     name: Plan targets
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     if: ${{ !contains(github.event.head_commit.message, '[no-deploy]') }}
     outputs:
       targets: ${{ steps.config.outputs.targets }}
@@ -22,7 +24,6 @@ jobs:
             echo "❌ deploy.config.json not found"; exit 1
           fi
 
-          # Normalize: wrap legacy single-target shape into a targets array
           TARGETS=$(jq -c '
             (if .targets then .targets else [{ s3Folder, source, bucket }] end)
             | map({
@@ -37,8 +38,6 @@ jobs:
           if [ "$(echo "$TARGETS" | jq 'length')" = "0" ]; then
             echo "❌ No targets in deploy.config.json"; exit 1
           fi
-
-          # Validate each target has s3Folder
           if echo "$TARGETS" | jq -e '.[] | select(.s3Folder == null or .s3Folder == "")' > /dev/null; then
             echo "❌ Every target needs s3Folder"; exit 1
           fi
@@ -51,6 +50,9 @@ jobs:
     name: Sync → ${{ matrix.target.s3Folder }}
     needs: plan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -60,9 +62,9 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ secrets.AWS_REGION }}
+          role-to-assume: ${{ inputs.role-arn }}
+          role-session-name: deploy-${{ github.event.repository.name }}-${{ github.run_id }}
+          aws-region: ${{ inputs.aws-region }}
 
       - name: Sync to S3
         env:
@@ -72,24 +74,18 @@ jobs:
           SOURCE:         ${{ matrix.target.source }}
           INCLUDES:       ${{ toJson(matrix.target.include) }}
           EXCLUDES:       ${{ toJson(matrix.target.exclude) }}
-          REGION:         ${{ secrets.AWS_REGION }}
+          REGION:         ${{ inputs.aws-region }}
         run: |
           BUCKET="${TARGET_BUCKET:-$DEFAULT_BUCKET}"
 
           ARGS=()
-
-          # If includes are specified, exclude-all then re-include the patterns
           if [ "$(echo "$INCLUDES" | jq 'length')" -gt 0 ]; then
             ARGS+=(--exclude "*")
             while IFS= read -r p; do ARGS+=(--include "$p"); done < <(echo "$INCLUDES" | jq -r '.[]')
           fi
-
-          # Per-target excludes
           while IFS= read -r p; do
             [ -n "$p" ] && ARGS+=(--exclude "$p")
           done < <(echo "$EXCLUDES" | jq -r '.[]')
-
-          # Default excludes (last, so they win for these specific paths)
           ARGS+=(--exclude ".git/*" --exclude ".github/*" --exclude ".gitignore")
           ARGS+=(--exclude "deploy.config.json" --exclude "README.md" --exclude "*.md")
 

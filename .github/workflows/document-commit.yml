@@ -1,22 +1,24 @@
 name: Document commit
 on:
   workflow_call:
-    secrets:
-      AWS_ACCESS_KEY_ID:     { required: true }
-      AWS_SECRET_ACCESS_KEY: { required: true }
-      AWS_REGION:            { required: true }
+    inputs:
+      role-arn:   { type: string, required: true }
+      aws-region: { type: string, required: true }
 
 jobs:
   document:
     name: Generate Slite docs
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     if: ${{ !contains(github.event.head_commit.message, '[no-doc]') }}
     steps:
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region:            ${{ secrets.AWS_REGION }}
+          role-to-assume: ${{ inputs.role-arn }}
+          role-session-name: docs-${{ github.event.repository.name }}-${{ github.run_id }}
+          aws-region: ${{ inputs.aws-region }}
 
       - name: Invoke githubDocGenerator
         env:
@@ -26,8 +28,8 @@ jobs:
           PUSHER:       ${{ github.event.pusher.name }}
           HEAD_MESSAGE: ${{ toJson(github.event.head_commit.message) }}
           COMMITS:      ${{ toJson(github.event.commits) }}
+          DOC_LAMBDA:   ${{ vars.DOC_LAMBDA_NAME || 'githubDocGenerator' }}
         run: |
-          # Build the Lambda payload (same shape handlePush expects)
           PAYLOAD=$(jq -c -n \
             --arg     repo         "$REPO" \
             --arg     after        "$AFTER" \
@@ -35,21 +37,12 @@ jobs:
             --arg     pusher       "$PUSHER" \
             --argjson head_message "$HEAD_MESSAGE" \
             --argjson commits      "$COMMITS" \
-            '{
-              mode:         "push",
-              repo:         $repo,
-              after:        $after,
-              before:       $before,
-              pusher:       $pusher,
-              head_message: $head_message,
-              commits:      $commits
-            }')
+            '{mode: "push", repo: $repo, after: $after, before: $before,
+              pusher: $pusher, head_message: $head_message, commits: $commits}')
 
-          # Event = async fire-and-forget: doc generation never blocks or
-          # fails the build. Drop "--invocation-type Event" to run it
-          # synchronously if you want errors surfaced in the Actions log.
+          # Async so doc generation never blocks or fails the build.
           aws lambda invoke \
-            --function-name githubDocGenerator \
+            --function-name "$DOC_LAMBDA" \
             --invocation-type Event \
             --cli-binary-format raw-in-base64-out \
             --payload "$PAYLOAD" \
