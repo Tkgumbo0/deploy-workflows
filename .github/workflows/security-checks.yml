@@ -1,0 +1,177 @@
+name: Security checks
+on:
+  workflow_call:
+    inputs:
+      semgrep-config: { type: string, required: false, default: 'p/owasp-top-ten' }
+      checkov-skip:   { type: string, required: false, default: 'CKV_AWS_18,CKV_AWS_21,CKV_AWS_115,CKV_AWS_116,CKV_AWS_117,CKV_AWS_173' }
+
+# Only what a push adds is checked, so existing findings never block a deploy.
+env:
+  GITLEAKS_VERSION: '8.30.1'
+  GITLEAKS_SHA256: '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb'
+  SEMGREP_VERSION: '1.189.0'
+  CHECKOV_VERSION: '3.4.14'
+
+jobs:
+  secrets:
+    name: Secrets (gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+      - name: Scan pushed commits
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER:  ${{ github.sha }}
+        run: |
+          if [ ! -f .gitleaks.toml ]; then
+            cat > /tmp/gitleaks.toml <<'EOF'
+          [extend]
+          useDefault = true
+
+          [[allowlists]]
+          description = "Supabase publishable keys are public by design"
+          regexes = ['''^sb_publishable_[A-Za-z0-9_-]+$''']
+          EOF
+            CONFIG=/tmp/gitleaks.toml
+          else
+            CONFIG=.gitleaks.toml
+          fi
+
+          if [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            RANGE="--log-opts=$BEFORE..$AFTER"
+          else
+            RANGE="--log-opts=-1 $AFTER"
+          fi
+
+          if /tmp/gitleaks git --config "$CONFIG" "$RANGE" --redact --no-banner --exit-code 1 --report-format json --report-path /tmp/leaks.json; then
+            echo "✅ No secrets in this push." >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## ⛔ Secrets found in this push"
+              echo
+              echo "| Rule | File | Line | Commit |"
+              echo "|---|---|---|---|"
+              jq -r '.[] | "| \(.RuleID) | `\(.File)` | \(.StartLine) | \(.Commit[0:7]) |"' /tmp/leaks.json
+              echo
+              echo "Remove the secret, rotate it (it is now in Git history), and load it from a secret store instead."
+              echo "If this is a false positive, add \`gitleaks:allow\` as a comment on that line."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  code:
+    name: Code (Semgrep OWASP)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - run: pip install --quiet "semgrep==${SEMGREP_VERSION}"
+      - name: Scan new code
+        env:
+          BEFORE: ${{ github.event.before }}
+          CONFIG: ${{ inputs.semgrep-config }}
+        run: |
+          BASELINE=()
+          if [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            BASELINE=(--baseline-commit "$BEFORE")
+          fi
+          if semgrep scan --config "$CONFIG" "${BASELINE[@]}" --metrics=off --severity ERROR \
+               --exclude node_modules --error --json --output /tmp/semgrep.json; then
+            echo "✅ No new high-severity code findings." >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## ⛔ New high-severity code findings"
+              echo
+              echo "| Rule | Where | Issue |"
+              echo "|---|---|---|"
+              jq -r '.results[] | "| \(.check_id | split(".") | last) | `\(.path):\(.start.line)` | \(.extra.message | gsub("\n"; " ") | .[0:200]) |"' /tmp/semgrep.json
+              echo
+              echo "If a finding is a false positive, add \`// nosemgrep\` on that line with a short reason."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  dependencies:
+    name: Dependencies (npm audit)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22.14.0'
+      - name: Audit lockfiles
+        run: |
+          FAILED=0
+          LOCKS=$(git ls-files '*package-lock.json' | grep -v 'node_modules/' || true)
+          if [ -z "$LOCKS" ]; then echo "No package-lock.json to audit." >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          for LOCK in $LOCKS; do
+            DIR=$(dirname "$LOCK")
+            if (cd "$DIR" && npm audit --omit=dev --audit-level=high); then
+              echo "✅ \`$LOCK\`: no high or critical vulnerabilities." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "⛔ \`$LOCK\`: high or critical vulnerabilities. Run \`npm audit\` in \`$DIR\` and update the packages." >> "$GITHUB_STEP_SUMMARY"
+              FAILED=1
+            fi
+          done
+          exit $FAILED
+
+  infrastructure:
+    name: Infrastructure (Checkov)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - name: Find changed infrastructure files
+        id: files
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER:  ${{ github.sha }}
+        run: |
+          if [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            CHANGED=$(git diff --name-only --diff-filter=ACMR "$BEFORE" "$AFTER")
+          else
+            CHANGED=$(git ls-files)
+          fi
+          FILES=$(echo "$CHANGED" | grep -E '(^|/)(template|serverless)\.(ya?ml|json)$|\.tf$|^\.github/workflows/.*\.ya?ml$' | grep -v node_modules || true)
+          echo "$FILES" > /tmp/iac-files.txt
+          echo "count=$(echo "$FILES" | grep -c . || true)" >> "$GITHUB_OUTPUT"
+      - if: steps.files.outputs.count == '0'
+        run: echo "No infrastructure files changed." >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.files.outputs.count != '0'
+        run: pip install --quiet "checkov==${CHECKOV_VERSION}"
+      - name: Scan changed files
+        if: steps.files.outputs.count != '0'
+        env:
+          SKIP: ${{ inputs.checkov-skip }}
+        run: |
+          ARGS=()
+          while read -r f; do [ -n "$f" ] && ARGS+=(--file "$f"); done < /tmp/iac-files.txt
+          if checkov "${ARGS[@]}" --skip-check "$SKIP" --compact --quiet; then
+            echo "✅ Changed infrastructure files pass Checkov." >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## ⛔ Infrastructure findings in changed files"
+              echo
+              echo "Open the **Infrastructure (Checkov)** job log for each failed check and how to fix it."
+              echo "To accept a finding on purpose, add \`# checkov:skip=<CHECK_ID>: <reason>\` to that resource."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
