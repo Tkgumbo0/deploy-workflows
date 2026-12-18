@@ -111,14 +111,25 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22.14.0'
-      - name: Audit lockfiles
+      - name: Audit changed lockfiles
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER:  ${{ github.sha }}
         run: |
+          set -o pipefail
           FAILED=0
-          LOCKS=$(git ls-files '*package-lock.json' | grep -v 'node_modules/' || true)
-          if [ -z "$LOCKS" ]; then echo "No package-lock.json to audit." >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          if [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            CHANGED=$(git diff --name-only --diff-filter=d "$BEFORE" "$AFTER")
+          else
+            CHANGED=$(git diff-tree -r --root --name-only --no-commit-id --diff-filter=d "$AFTER")
+          fi
+          LOCKS=$(echo "$CHANGED" | grep -E '(^|/)package-lock\.json$' | grep -v 'node_modules/' || true)
+          if [ -z "$LOCKS" ]; then echo "✅ No package-lock.json changed in this push." >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
           for LOCK in $LOCKS; do
             DIR=$(dirname "$LOCK")
             if (cd "$DIR" && npm audit --omit=dev --audit-level=high); then
